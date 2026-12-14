@@ -77,6 +77,8 @@
         <StackPanel x:Name="BrowserPanel">
             <TextBlock x:Name="BrowserLabel" Style="{StaticResource Label}" Text="Open in" />
             <ComboBox x:Name="BrowserCombo" SelectionChanged="BrowserCombo_SelectionChanged" />
+            <CheckBox x:Name="SwitchToOpenTabCheck" Foreground="White" Margin="0,10,0,0"
+                      Content="If it's already open, switch to that tab instead of opening it again" />
         </StackPanel>
 
         <TextBlock Style="{StaticResource Label}" Text="Color" />
