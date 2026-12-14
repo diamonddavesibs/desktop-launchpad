@@ -60,18 +60,21 @@ Open the launchpad and click **Edit** in the top-right corner:
 
 ### Switching to a tab that's already open
 
-When you click a website card and that site is already open in the card's browser, the launchpad
-switches to its tab instead of opening another copy. It checks the address bar of each browser
-window's current tab, then the titles of the other tabs (for example "Gmail" for
-`mail.google.com`, "GitHub" for `github.com`, or the name on the card). If nothing matches within
-about two seconds, the site opens in a new tab as before. Untick **If it's already open, switch to
-that tab** in the card's form to always open a new one.
+When you click a website card and that site is already open in any browser (Chrome, Edge, Brave,
+Opera, Vivaldi or Firefox), the launchpad switches to its tab instead of opening another copy.
 
-It works with Chrome, Edge, Brave, Opera, Vivaldi and Firefox. Limits: Windows doesn't let other apps
-read a browser's tab addresses, so tabs other than the current one are recognised by their title.
-A site whose title doesn't mention its name may not be found; add `"tabTitle": "word in the title"`
-to that card in `cards.json`. Tabs in a minimised window are found, but tabs in another Windows
-virtual desktop may not be.
+It compares web addresses: the tab must be on the same site and inside the card's address, so a card
+for `https://mail.google.com/mail/u/1/` finds that Gmail account and not your other one, and a card
+for one GitHub repo doesn't match another. Windows only lets other apps read the address of each
+window's current tab, so the launchpad flips through the other tabs in the background to check
+theirs, starting with the ones whose title looks right (such as "Gmail", or an email address
+followed by "Mail"). If it doesn't find the site, it puts every window back on the tab it was
+showing and opens the site in a new tab as before. The search gives up after about six seconds.
+
+Untick **If it's already open, switch to that tab** in the card's form to always open a new one.
+If a site moves you to a different address after it opens (so its tabs never match the card),
+add `"tabTitle": "word in the title"` to that card in `cards.json` and it will be found by title.
+Flipping through tabs reloads any tab the browser had put to sleep to save memory.
 
 Right-click the tray icon and tick **Start with Windows** to have the launchpad ready after every restart.
 
