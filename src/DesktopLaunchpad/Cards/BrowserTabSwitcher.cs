@@ -3,21 +3,21 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Windows.Automation;
-using Microsoft.Win32;
 
 namespace DesktopLaunchpad.Cards;
 
 /// <summary>
 /// Looks for a browser tab that already shows a website and brings it to the front.
 /// Windows has no API that lists browser tabs, so this reads the browser's own
-/// window through UI Automation (the accessibility interface screen readers use):
-/// the address bar of each window's current tab, and the titles in the tab strip.
-/// Works with Chrome, Edge, Brave, Opera, Vivaldi and Firefox.
+/// window through UI Automation (the accessibility interface screen readers use).
+/// Only the current tab's address can be read, so other tabs are selected one by one in
+/// the background (likely ones first, judged by title) and their address checked.
+/// Works with Chrome, Edge, Brave, Opera, Vivaldi and Firefox, whichever browser the card uses.
 /// </summary>
 public static class BrowserTabSwitcher
 {
     /// <summary>Longest time to spend looking before opening the site normally instead.</summary>
-    private static readonly TimeSpan TimeLimit = TimeSpan.FromSeconds(2.5);
+    private static readonly TimeSpan TimeLimit = TimeSpan.FromSeconds(6);
 
     private const int MaxDepth = 16;
     private const int MaxNodesPerWindow = 1500;
@@ -68,26 +68,22 @@ public static class BrowserTabSwitcher
     };
 
     /// <summary>
-    /// Finds an open tab for <paramref name="url"/> in the browser the card uses and switches to it.
-    /// Returns false (without side effects) if there's none, or if looking takes too long.
+    /// Finds an open tab for <paramref name="url"/> and switches to it. Returns false if there's
+    /// none, or if looking takes too long; any tab it tried along the way is put back.
     /// </summary>
     public static bool TrySwitchTo(string url, string? browser, string? tabTitle, string? cardTitle)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host)) return false;
 
+        var target = new Target(StripWww(uri.Host), uri.AbsolutePath.TrimEnd('/'));
         var processNames = ProcessNamesFor(browser);
-        var host = StripWww(uri.Host);
-        var hints = TitleHints(host, tabTitle, cardTitle);
+        var hints = TitleHints(target.Host, target.Path, tabTitle, cardTitle);
+        var trustTitle = !string.IsNullOrWhiteSpace(tabTitle);
 
         // UI Automation is a cross-process call that can stall on a busy browser,
         // so search on a worker and give up after the time limit.
-        var cancelled = 0;
-        var search = Task.Run(() =>
-        {
-            var match = FindTab(processNames, host, hints);
-            if (match is null || Volatile.Read(ref cancelled) == 1) return false;
-            return Activate(match);
-        });
+        var cancel = new CancellationTokenSource(); // not disposed: a timed-out search may still check it
+        var search = Task.Run(() => Search(processNames, target, hints, trustTitle, cancel.Token));
 
         try
         {
@@ -99,8 +95,8 @@ public static class BrowserTabSwitcher
             return false;
         }
 
-        // Too slow: open the site normally, and make sure a late result doesn't also switch tabs.
-        Interlocked.Exchange(ref cancelled, 1);
+        // Too slow: open the site normally. The search stops, puts back any tab it tried, and doesn't switch.
+        cancel.Cancel();
         return false;
     }
 
@@ -110,56 +106,153 @@ public static class BrowserTabSwitcher
         @"[-–—|]\s*(Google Search|Bing|DuckDuckGo|Yahoo Search|Search)\s*$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private sealed record TabMatch(IntPtr Window, AutomationElement? Tab);
+    /// <summary>Gmail titles look like "Inbox - me@example.com - Gmail", or "... - Company Mail" for work accounts.</summary>
+    private static readonly Regex MailTitle = new(
+        @"\S+@\S+\.\S+\s+[-–—]\s+.*Mail\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// What an open tab's address must look like: the same site, and inside the card's path,
+    /// so a card for mail.google.com/mail/u/1 only matches that Gmail account and a card for
+    /// one GitHub repo doesn't match another.
+    /// </summary>
+    private sealed record Target(string Host, string Path)
+    {
+        public bool Matches(Uri? address)
+        {
+            if (address is null || !string.Equals(StripWww(address.Host), Host, StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (Path.Length == 0) return true;
+            var path = address.AbsolutePath.TrimEnd('/');
+            return path.Equals(Path, StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith(Path + "/", StringComparison.OrdinalIgnoreCase);
+        }
+    }
 
     private sealed class WindowScan
     {
         public required IntPtr Handle { get; init; }
-        public string? CurrentHost { get; set; }
+        public AutomationElement? AddressBar { get; set; }
         public List<AutomationElement> Tabs { get; } = new();
+        public AutomationElement? OriginalTab { get; set; }
+        public bool Changed { get; set; }
     }
 
-    private static TabMatch? FindTab(HashSet<string> processNames, string host, List<Regex> hints)
+    private static bool Search(HashSet<string> processNames, Target target, List<Regex> hints, bool trustTitle, CancellationToken cancel)
+    {
+        var scans = new List<WindowScan>();
+        try
+        {
+            // Front-most windows first, so the most recently used match wins.
+            foreach (var hwnd in BrowserWindows(processNames))
+            {
+                if (cancel.IsCancellationRequested) return false;
+                var scan = new WindowScan { Handle = hwnd };
+                try
+                {
+                    Walk(AutomationElement.FromHandle(hwnd), scan, 0, new int[1]);
+                    scan.OriginalTab = scan.Tabs.FirstOrDefault(IsSelected);
+                }
+                catch (Exception ex) when (IsGone(ex))
+                {
+                    continue; // window closed or browser busy
+                }
+
+                // Best: a window is already showing the site. Just bring it forward.
+                if (target.Matches(ReadAddress(scan)))
+                {
+                    if (cancel.IsCancellationRequested) return false;
+                    BringToFront(hwnd);
+                    return true;
+                }
+                scans.Add(scan);
+            }
+
+            // Next, look at the other tabs: those whose title names the site first, then the rest.
+            // Only the current tab's address can be read, so each one is selected in turn (in the
+            // background) and its address checked.
+            var likely = new List<(WindowScan Scan, AutomationElement Tab)>();
+            var others = new List<(WindowScan Scan, AutomationElement Tab)>();
+            foreach (var scan in scans)
+            {
+                foreach (var tab in scan.Tabs)
+                {
+                    if (ReferenceEquals(tab, scan.OriginalTab)) continue;
+                    var name = NameOf(tab);
+                    var named = !SearchResults.IsMatch(name)
+                        && (hints.Any(h => h.IsMatch(name)) || (target.Host == "mail.google.com" && MailTitle.IsMatch(name)));
+                    (named ? likely : others).Add((scan, tab));
+                }
+            }
+
+            foreach (var (scan, tab) in likely.Concat(others))
+            {
+                if (cancel.IsCancellationRequested) break;
+                var named = likely.Contains((scan, tab));
+
+                if (scan.AddressBar is null || (trustTitle && named))
+                {
+                    // Can't read this browser's address bar (or the card says which title to trust): go by title.
+                    if (!named) continue;
+                    if (cancel.IsCancellationRequested) break;
+                    var selected = TrySelect(tab);
+                    BringToFront(scan.Handle);
+                    if (!selected) TryClick(tab);
+                    return true;
+                }
+
+                var before = ReadAddressText(scan);
+                if (!TrySelect(tab)) continue;
+                scan.Changed = true;
+                var address = WaitForAddress(scan, before, cancel);
+                if (target.Matches(address) && !cancel.IsCancellationRequested)
+                {
+                    scan.Changed = false; // keep this tab
+                    BringToFront(scan.Handle);
+                    return true;
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            // Put back the tab each window was showing if we switched it and didn't find the site there.
+            foreach (var scan in scans.Where(s => s.Changed && s.OriginalTab is not null))
+                TrySelect(scan.OriginalTab!);
+        }
+    }
+
+    /// <summary>Waits briefly for the address bar to show the newly selected tab's address.</summary>
+    private static Uri? WaitForAddress(WindowScan scan, string? before, CancellationToken cancel)
     {
         var clock = Stopwatch.StartNew();
-        var scans = new List<WindowScan>();
-
-        // Front-most windows first, so the most recently used match wins.
-        foreach (var hwnd in BrowserWindows(processNames))
+        string? text = before;
+        while (clock.ElapsedMilliseconds < 600 && !cancel.IsCancellationRequested)
         {
-            if (clock.Elapsed > TimeLimit) break;
-            var scan = new WindowScan { Handle = hwnd };
-            try
-            {
-                Walk(AutomationElement.FromHandle(hwnd), scan, 0, new int[1]);
-            }
-            catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
-            {
-                continue; // window closed or browser busy
-            }
-
-            // Best: the address bar shows exactly this site. Nothing to select, just bring the window forward.
-            if (scan.CurrentHost is not null && string.Equals(scan.CurrentHost, host, StringComparison.OrdinalIgnoreCase))
-                return new TabMatch(hwnd, null);
-
-            scans.Add(scan);
+            Thread.Sleep(40);
+            text = ReadAddressText(scan);
+            if (text != before) break;
         }
-
-        // Otherwise: a tab whose title names the site.
-        if (hints.Count == 0) return null;
-        foreach (var scan in scans)
-        {
-            foreach (var tab in scan.Tabs)
-            {
-                string name;
-                try { name = tab.Current.Name ?? ""; }
-                catch (ElementNotAvailableException) { continue; }
-                if (SearchResults.IsMatch(name)) continue; // "gmail - Google Search" isn't Gmail
-                if (hints.Any(h => h.IsMatch(name))) return new TabMatch(scan.Handle, tab);
-            }
-        }
-        return null;
+        return ParseAddress(text);
     }
+
+    private static bool IsSelected(AutomationElement tab)
+    {
+        try
+        {
+            return tab.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var p) && ((SelectionItemPattern)p).Current.IsSelected;
+        }
+        catch (Exception ex) when (IsGone(ex)) { return false; }
+    }
+
+    private static string NameOf(AutomationElement element)
+    {
+        try { return element.Current.Name ?? ""; }
+        catch (Exception ex) when (IsGone(ex)) { return ""; }
+    }
+
+    private static bool IsGone(Exception ex) =>
+        ex is ElementNotAvailableException or COMException or InvalidOperationException;
 
     /// <summary>
     /// Walks the browser's own controls (tab strip, toolbar, address bar), skipping web page
@@ -176,9 +269,10 @@ public static class BrowserTabSwitcher
             scan.Tabs.Add(element);
             return;
         }
-        if (type == ControlType.Edit && scan.CurrentHost is null)
+        if (type == ControlType.Edit)
         {
-            scan.CurrentHost = HostFromAddressBar(element);
+            // The first box with a web address in it is the address bar.
+            if (scan.AddressBar is null && ParseAddress(ValueOf(element)) is not null) scan.AddressBar = element;
             return;
         }
 
@@ -187,21 +281,31 @@ public static class BrowserTabSwitcher
             Walk(child, scan, depth + 1, visited);
     }
 
-    private static string? HostFromAddressBar(AutomationElement edit)
+    private static string? ValueOf(AutomationElement edit)
     {
-        if (!edit.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern)) return null;
-        var text = ((ValuePattern)pattern).Current.Value?.Trim();
+        try
+        {
+            return edit.TryGetCurrentPattern(ValuePattern.Pattern, out var p) ? ((ValuePattern)p).Current.Value : null;
+        }
+        catch (Exception ex) when (IsGone(ex)) { return null; }
+    }
+
+    private static string? ReadAddressText(WindowScan scan) => scan.AddressBar is null ? null : ValueOf(scan.AddressBar);
+
+    private static Uri? ReadAddress(WindowScan scan) => ParseAddress(ReadAddressText(scan));
+
+    private static Uri? ParseAddress(string? text)
+    {
+        text = text?.Trim();
         if (string.IsNullOrEmpty(text) || text.Contains(' ')) return null;
 
         // Chrome and Edge hide "https://" in the address bar.
         if (!text.Contains("://", StringComparison.Ordinal)) text = "https://" + text;
-        return Uri.TryCreate(text, UriKind.Absolute, out var uri) && uri.Host.Contains('.')
-            ? StripWww(uri.Host)
-            : null;
+        return Uri.TryCreate(text, UriKind.Absolute, out var uri) && uri.Host.Contains('.') ? uri : null;
     }
 
     /// <summary>Phrases that identify the site in a tab title, as whole-word patterns.</summary>
-    private static List<Regex> TitleHints(string host, string? tabTitle, string? cardTitle)
+    private static List<Regex> TitleHints(string host, string path, string? tabTitle, string? cardTitle)
     {
         var phrases = new List<string>();
         if (!string.IsNullOrWhiteSpace(tabTitle))
@@ -212,6 +316,9 @@ public static class BrowserTabSwitcher
         {
             if (KnownTabTitles.TryGetValue(host, out var known)) phrases.Add(known);
             if (SiteName(host) is string site) phrases.Add(site);
+            // The last part of the address, such as the repo name in github.com/me/my-repo.
+            var lastPart = path.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+            if (lastPart is { Length: >= 4 } && !lastPart.All(char.IsDigit)) phrases.Add(Uri.UnescapeDataString(lastPart));
             if (!string.IsNullOrWhiteSpace(cardTitle) && cardTitle.Trim().Length >= 3 && !cardTitle.Contains("://"))
                 phrases.Add(cardTitle.Trim());
         }
@@ -247,8 +354,8 @@ public static class BrowserTabSwitcher
 
         if (string.IsNullOrEmpty(browser) || browser.Equals("default", StringComparison.OrdinalIgnoreCase))
         {
-            if (DefaultBrowserProcess() is string process) names.Add(process);
-            else names.UnionWith(BrowserProcesses.Values); // unknown default: look in all of them
+            // The site may be open in any browser, not just the one Windows calls the default.
+            names.UnionWith(BrowserProcesses.Values);
         }
         else if (BrowserProcesses.TryGetValue(browser, out var known))
         {
@@ -259,22 +366,6 @@ public static class BrowserTabSwitcher
             names.Add(Path.GetFileNameWithoutExtension(Environment.ExpandEnvironmentVariables(browser)));
         }
         return names;
-    }
-
-    /// <summary>The process name of the browser Windows opens web links in, if it's one we know.</summary>
-    private static string? DefaultBrowserProcess()
-    {
-        using var key = Registry.CurrentUser.OpenSubKey(
-            @"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice");
-        var progId = key?.GetValue("ProgId") as string ?? "";
-
-        if (progId.StartsWith("ChromeHTML", StringComparison.OrdinalIgnoreCase)) return "chrome";
-        if (progId.StartsWith("MSEdge", StringComparison.OrdinalIgnoreCase)) return "msedge";
-        if (progId.StartsWith("Firefox", StringComparison.OrdinalIgnoreCase)) return "firefox";
-        if (progId.StartsWith("Brave", StringComparison.OrdinalIgnoreCase)) return "brave";
-        if (progId.StartsWith("Opera", StringComparison.OrdinalIgnoreCase)) return "opera";
-        if (progId.StartsWith("Vivaldi", StringComparison.OrdinalIgnoreCase)) return "vivaldi";
-        return null;
     }
 
     private static List<IntPtr> BrowserWindows(HashSet<string> processNames)
@@ -301,14 +392,6 @@ public static class BrowserTabSwitcher
     }
 
     // ----- Switching to it -----
-
-    private static bool Activate(TabMatch match)
-    {
-        var selected = match.Tab is null || TrySelect(match.Tab);
-        BringToFront(match.Window);
-        if (!selected && match.Tab is not null) selected = TryClick(match.Tab);
-        return selected;
-    }
 
     private static bool TrySelect(AutomationElement tab)
     {
