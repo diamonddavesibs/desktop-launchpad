@@ -75,6 +75,8 @@ public static class CardStore
     private const string HelpText =
         "Easiest: open the launchpad and click Edit. To edit by hand: each card needs a title, a type (program or website) and a target. " +
         "Website cards can set browser to default, chrome, edge, firefox, brave, opera, vivaldi or a path to a browser .exe. " +
+        "If the site is already open there, its tab is brought forward instead; set switchToOpenTab to false to always open a new one, " +
+        "or set tabTitle to a word in the tab's title if an open tab isn't found. " +
         "Optional: arguments (programs), color such as #2563EB, and x/y/width/height for position. Save, then reopen the launchpad.";
 
     private static CardFile StarterCards() => new()

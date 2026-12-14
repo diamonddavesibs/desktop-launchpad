@@ -49,6 +49,7 @@ public partial class CardEditorWindow : Window
         TargetBox.Text = _card.Type == CardType.Workspace ? "" : _card.Target;
         ArgumentsBox.Text = _card.Arguments ?? "";
         _color = _card.Color;
+        SwitchToOpenTabCheck.IsChecked = _card.SwitchToOpenTab != false;
 
         FillBrowsers(_card.Browser);
         BuildSwatches();
@@ -311,6 +312,8 @@ public partial class CardEditorWindow : Window
         _card.Browser = IsWebsite ? (BrowserCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "default" : null;
         _card.Color = _color;
         _card.Items = null;
+        _card.SwitchToOpenTab = IsWebsite && SwitchToOpenTabCheck.IsChecked == false ? false : null;
+        if (!IsWebsite) _card.TabTitle = null;
 
         Result = _card;
         DialogResult = true;
@@ -335,6 +338,8 @@ public partial class CardEditorWindow : Window
         _card.Browser = null;
         _card.Items = _items;
         _card.Color = _color;
+        _card.SwitchToOpenTab = SwitchToOpenTabCheck.IsChecked == false ? false : null;
+        _card.TabTitle = null;
 
         Result = _card;
         DialogResult = true;

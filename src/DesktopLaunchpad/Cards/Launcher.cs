@@ -60,6 +60,7 @@ public static class Launcher
                     Target = item.Target,
                     Arguments = item.Arguments,
                     Browser = item.Browser,
+                    SwitchToOpenTab = card.SwitchToOpenTab,
                 });
             }
             catch (LaunchException ex)
@@ -110,6 +111,9 @@ public static class Launcher
     {
         var url = NormalizeUrl(card.Target);
         var browser = card.Browser?.Trim();
+
+        if (card.SwitchToOpenTab != false && BrowserTabSwitcher.TrySwitchTo(url, browser, card.TabTitle, card.Title))
+            return;
 
         if (string.IsNullOrEmpty(browser) || browser.Equals("default", StringComparison.OrdinalIgnoreCase))
         {

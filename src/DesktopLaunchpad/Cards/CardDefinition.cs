@@ -52,6 +52,18 @@ public sealed class CardDefinition
     /// </summary>
     public string? Browser { get; set; }
 
+    /// <summary>
+    /// Website and workspace cards: when the site is already open in the browser, switch to
+    /// that tab instead of opening it again. Left empty, this is on.
+    /// </summary>
+    public bool? SwitchToOpenTab { get; set; }
+
+    /// <summary>
+    /// Optional, website cards: a word or phrase the site's tab title contains, for sites
+    /// whose open tab isn't found automatically.
+    /// </summary>
+    public string? TabTitle { get; set; }
+
     /// <summary>Optional card background, such as "#2563EB".</summary>
     public string? Color { get; set; }
 

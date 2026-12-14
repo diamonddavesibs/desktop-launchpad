@@ -58,6 +58,21 @@ Open the launchpad and click **Edit** in the top-right corner:
 - Click a card (or its pencil) to change it, or the bin to delete it.
 - Click **Done** or press **Esc** when finished. Changes are saved as you go.
 
+### Switching to a tab that's already open
+
+When you click a website card and that site is already open in the card's browser, the launchpad
+switches to its tab instead of opening another copy. It checks the address bar of each browser
+window's current tab, then the titles of the other tabs (for example "Gmail" for
+`mail.google.com`, "GitHub" for `github.com`, or the name on the card). If nothing matches within
+about two seconds, the site opens in a new tab as before. Untick **If it's already open, switch to
+that tab** in the card's form to always open a new one.
+
+It works with Chrome, Edge, Brave, Opera, Vivaldi and Firefox. Limits: Windows doesn't let other apps
+read a browser's tab addresses, so tabs other than the current one are recognised by their title.
+A site whose title doesn't mention its name may not be found; add `"tabTitle": "word in the title"`
+to that card in `cards.json`. Tabs in a minimised window are found, but tabs in another Windows
+virtual desktop may not be.
+
 Right-click the tray icon and tick **Start with Windows** to have the launchpad ready after every restart.
 
 ### The cards file
@@ -88,6 +103,8 @@ Cards are saved in `%AppData%\DesktopLaunchpad\cards.json` (the previous version
 | `target` | Programs: an .exe name, full path, shortcut, file or folder. Websites: the address |
 | `arguments` | Optional, programs only: command-line arguments |
 | `browser` | Optional, websites only: `default`, `chrome`, `edge`, `firefox`, `brave`, `opera`, `vivaldi`, or the full path to a browser .exe |
+| `switchToOpenTab` | Optional, websites and workspaces: `false` always opens a new tab. Left out, an open tab for the site is brought forward instead |
+| `tabTitle` | Optional, websites only: a word in the site's tab title, for when its open tab isn't found automatically |
 | `color` | Optional card color, such as `#2563EB` |
 | `items` | Workspaces only: a list of things to open, each with its own `type` (`program` or `website`), `target`, and optional `arguments` or `browser` |
 | `x`, `y`, `width`, `height` | Optional position and size. Leave them out and the card is placed automatically |
@@ -114,6 +131,7 @@ The choice is saved in `%AppData%\DesktopLaunchpad\settings.json`.
 | `LaunchpadWindow.xaml` | The full-screen dashboard that shows the cards |
 | `Cards/CardStore.cs` | Reads `cards.json` and writes the starter cards on first run |
 | `Cards/Launcher.cs` | Opens programs and websites, finds installed browsers |
+| `Cards/BrowserTabSwitcher.cs` | Finds a browser tab that already shows a website and switches to it |
 | `Cards/CardView.cs` | Draws each card and handles click, drag and resize |
 | `CardEditorWindow.xaml` | The form for adding and changing a card |
 | `ThemeWindow.xaml` | The Theme picker |
